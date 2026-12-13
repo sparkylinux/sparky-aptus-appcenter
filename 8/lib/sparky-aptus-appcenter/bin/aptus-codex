@@ -1,0 +1,182 @@
+#!/bin/bash
+# Codex CLI by OpenAI, Apache-2.0, for APTus AppCenter.
+# OpenAI's current release, installed for the person who started APTus, where OpenAI's own installer puts it
+# (~/.codex/packages/standalone and ~/.local/bin/codex), so Codex CLI updates itself there with "codex update".
+# Nothing of Codex CLI is pinned here: each install reads the release from OpenAI's own release host at that moment, as
+# OpenAI's installer does, and checks it against the Sigstore signature OpenAI's release workflow made for it and the
+# release's own SHA-256 list. GitHub's API is not asked: it allows an address without a sign-in 60 requests an hour.
+# GNU GPL 3
+
+HOST="releases.openai.com"
+CHANNEL="https://$HOST/codex/channels/latest"
+IDENTITY="https://github.com/openai/codex/.github/workflows/rust-release.yml@refs/tags/rust-v"
+ISSUER="https://token.actions.githubusercontent.com"
+TARGET="x86_64-unknown-linux-musl"
+PACKAGE="codex-package-$TARGET.tar.gz"
+
+finish() {
+	echo "$1"
+	echo "Press <ENTER> to exit..."
+	read -r
+	exit "$2"
+}
+
+# ask the host for $1 (GET into $2, or HEAD when $2 is "-"; $3 names it in a message); on any failure say what the host
+# answered and return 1
+ask() {
+	local url="$1" out="$2" what="$3" headers code status wait reset
+	headers=$(mktemp)
+	if [ "$out" = - ]; then
+		status=$(curl -sS -L --proto =https --proto-redir =https --connect-timeout 30 --max-time 120 --head -o /dev/null -D "$headers" -w '%{http_code}' "$url" 2>/dev/null)
+	else
+		status=$(curl -sS -L --proto =https --proto-redir =https --connect-timeout 30 --max-time 1800 ${LIMIT:+--max-filesize "$LIMIT"} -o "$out" -D "$headers" -w '%{http_code}' "$url" 2>/dev/null)
+	fi
+	code=$?
+	LENGTH=$(tr -d '\r' < "$headers" | grep -i '^content-length:' | tail -n1 | awk '{print $2}')
+	wait=$(tr -d '\r' < "$headers" | grep -i '^retry-after:' | tail -n1 | cut -d' ' -f2-)
+	reset=$(tr -d '\r' < "$headers" | grep -i '^x-ratelimit-reset:' | tail -n1 | awk '{print $2}')
+	[ -n "$reset" ] || reset=$(tr -d '\r' < "$headers" | grep -i '^ratelimit-reset:' | tail -n1 | awk '{print $2}' | sed -n 's/^\([0-9]*\)$/+\1/p')
+	rm -f -- "$headers"
+	case $code in
+		0) ;;
+		35|51|53|54|58|59|60|64|66|77|80|82|83|90|91)
+			echo "A secure connection to $HOST could not be set up (curl exit $code): its certificate is not trusted on this computer."; return 1 ;;
+		23) echo "There is no room for $what in $PWD."; return 1 ;;
+		63) echo "$what is bigger than $HOST said."; return 1 ;;
+		*) if [ "${status:-000}" = 000 ]; then
+			echo "Cannot reach $HOST (curl exit $code). Check your Internet connection."; return 1
+		   fi ;;
+	esac
+	case $status in
+		2??) return 0 ;;
+		404|410) echo "$HOST does not have $what now (HTTP $status)." ;;
+		403|429)
+			if [[ $wait =~ ^[0-9]+$ ]]; then wait=$(date -u -d "@$(( $(date +%s) + wait ))" +'%H:%M UTC')
+			elif [ -n "$wait" ]; then wait=$(date -u -d "$wait" +'%H:%M UTC' 2>/dev/null)
+			elif [[ $reset =~ ^\+[0-9]+$ ]]; then wait=$(date -u -d "@$(( $(date +%s) ${reset} ))" +'%H:%M UTC')
+			elif [[ $reset =~ ^[0-9]+$ ]]; then wait=$(date -u -d "@$reset" +'%H:%M UTC')
+			fi
+			echo "$HOST refused this computer's address (HTTP $status)${wait:+ and asks to try again after $wait}. That is the host's limit, not a missing release." ;;
+		5??) echo "$HOST answered with an error of its own (HTTP $status). Try again later." ;;
+		*) echo "$HOST answered HTTP $status for $what." ;;
+	esac
+	return 1
+}
+
+# the release, as OpenAI's host says it now: one "NAME SIZE SHA256 URL" line per file; the record names no size, so each
+# file's size is the host's answer to a HEAD on that exact address (said before the download and used as its bound)
+record() {
+	local work="$1" name sum url
+	ask "$CHANNEL" "$work/channel" "the current Codex CLI release" || return 1
+	python3 -c '
+import json, re, sys
+r = json.load(open(sys.argv[1]))
+m = re.fullmatch(r"rust-v([0-9]+\.[0-9]+\.[0-9]+)", r.get("tag_name", ""))
+if not m:
+    sys.exit("OpenAI'"'"'s release host names no release now.")
+names = [sys.argv[2], sys.argv[2] + ".sigstore", "codex-package_SHA256SUMS"]
+base = "https://releases.openai.com/codex/releases/" + m[1] + "/"
+found = {a["name"]: a for a in r["assets"] if a["name"] in names}
+if sorted(found) != sorted(names):
+    sys.exit("OpenAI'"'"'s release host has no " + sys.argv[2] + " in release " + m[1] + ".")
+for n in names:
+    kind, _, digest = found[n].get("digest", "").partition(":")
+    if kind != "sha256" or not re.fullmatch("[0-9a-f]{64}", digest) or found[n]["browser_download_url"] != base + n:
+        sys.exit("OpenAI'"'"'s release record for " + n + " is not as expected.")
+    print(n, digest, base + n)
+' "$work/channel" "$PACKAGE" > "$work/names" 2>&1 || { cat "$work/names"; return 1; }
+	: > "$work/files"
+	while read -r name sum url; do
+		ask "$url" - "$name" || return 1
+		[[ $LENGTH =~ ^[0-9]+$ ]] || { echo "$HOST does not say the size of $name, so the download cannot be bounded."; return 1; }
+		echo "$name $LENGTH $sum $url" >> "$work/files"
+	done < "$work/names"
+}
+
+if [ "$1" = info ]; then
+	WORKDIR=$(mktemp -d) || exit 1
+	trap 'rm -rf -- "$WORKDIR"' EXIT
+	record "$WORKDIR" || exit 1
+	echo "$(sed -n 's#.*/codex/releases/\([0-9.]*\)/.*#\1#p' "$WORKDIR/files" | head -n1) $(awk '{s+=$2} END {print s}' "$WORKDIR/files")"
+	exit 0
+fi
+
+# everything below "place" and "unplace" runs as the person, never as root
+if [ "$1" = place ]; then
+	ROOT="$HOME/.codex/packages/standalone"
+	LINK="$HOME/.local/bin/codex"
+	if [ -e "$LINK" ] || [ -L "$LINK" ]; then
+		[ "$(readlink "$LINK")" = "$ROOT/current/bin/codex" ] || { echo "$LINK is not from OpenAI's installer. It was left alone."; exit 1; }
+	fi
+	mkdir -p "$ROOT/releases" "$HOME/.local/bin" || exit 1
+	WORKDIR=$(mktemp -d "$ROOT/releases/.aptus.XXXXXXXX") || exit 1
+	trap 'rm -rf -- "$WORKDIR"' EXIT
+	cd "$WORKDIR" || exit 1
+	record "$WORKDIR" || exit 1
+	VERSION=$(sed -n 's#.*/codex/releases/\([0-9.]*\)/.*#\1#p' files | head -n1)
+	while read -r NAME SIZE SUM URL; do
+		echo "Downloading $NAME ($SIZE bytes) from OpenAI's release host."
+		LIMIT="$SIZE" ask "$URL" "$NAME" "$NAME" || exit 1
+		echo "$SUM  $NAME" | sha256sum -c - || { echo "$NAME differs from OpenAI's release. It was deleted."; exit 1; }
+	done < files
+	grep -qx "$(sed -n "1s/^[^ ]* [^ ]* \([0-9a-f]*\) .*/\1/p" files)  $PACKAGE" codex-package_SHA256SUMS ||
+		{ echo "$PACKAGE is not in the release's SHA-256 list."; exit 1; }
+	TUF_ROOT="$WORKDIR/sigstore" cosign verify-blob --new-bundle-format=false --bundle "$PACKAGE.sigstore" \
+		--certificate-identity "$IDENTITY$VERSION" --certificate-oidc-issuer "$ISSUER" "$PACKAGE" ||
+		{ echo "The Sigstore signature of $PACKAGE does not match OpenAI's release workflow."; exit 1; }
+	mkdir release && tar -xzf "$PACKAGE" -C release --no-same-owner || { echo "Could not unpack Codex CLI."; exit 1; }
+	for FILE in codex-package.json bin/codex bin/codex-code-mode-host codex-path/rg codex-resources/bwrap; do
+		[ -f "release/$FILE" ] || { echo "The release lacks $FILE."; exit 1; }
+	done
+	chmod 0755 release/bin/codex release/bin/codex-code-mode-host release/codex-path/rg release/codex-resources/bwrap
+	[ ! -f release/bin/codex-exec-server ] || chmod 0755 release/bin/codex-exec-server
+	ln -s bin/codex release/codex
+	rm -rf -- "$ROOT/releases/$VERSION-$TARGET"
+	mv release "$ROOT/releases/$VERSION-$TARGET" || exit 1
+	ln -sfn "$ROOT/releases/$VERSION-$TARGET" "$ROOT/current" || exit 1
+	ln -sfn "$ROOT/current/bin/codex" "$LINK" || exit 1
+	printf '%s' "$VERSION-$TARGET" > "$ROOT/auto-update-version"
+	"$LINK" --version | grep -qx "codex-cli $VERSION" || { rm -rf -- "$ROOT" "$LINK"; echo "Codex CLI did not start. It was removed again."; exit 1; }
+	echo "Installed Codex CLI $VERSION for $USER in $ROOT."
+	exit 0
+fi
+
+if [ "$1" = unplace ]; then
+	ROOT="$HOME/.codex/packages/standalone"
+	LINK="$HOME/.local/bin/codex"
+	if [ "$(readlink "$LINK")" = "$ROOT/current/bin/codex" ]; then
+		rm -f "$LINK" || exit 1
+	fi
+	rm -rf -- "$ROOT" || exit 1
+	exit 0
+fi
+
+# APTus runs as root (remsu, pkexec): the person is the one pkexec names
+USERNAME=$(getent passwd "${PKEXEC_UID:-}" | cut -d: -f1)
+USERHOME=$(getent passwd "${PKEXEC_UID:-}" | cut -d: -f6)
+if [ -z "$USERNAME" ] || [ "$PKEXEC_UID" = 0 ]; then
+	finish "APTus could not tell who started it, so nothing was changed." 1
+fi
+asuser() {
+	runuser -u "$USERNAME" -- env HOME="$USERHOME" USER="$USERNAME" LOGNAME="$USERNAME" PATH=/usr/bin:/bin "$@"
+}
+
+if [ "$1" = installed ]; then
+	[ "$(readlink "$USERHOME/.local/bin/codex")" = "$USERHOME/.codex/packages/standalone/current/bin/codex" ] || exit 1
+	asuser "$USERHOME/.local/bin/codex" --version
+	exit $?
+fi
+
+if [ "$1" = remove ]; then
+	asuser "$0" unplace || finish "Could not remove Codex CLI." 1
+	finish "Codex CLI was removed from $USERHOME/.codex/packages/standalone. Your settings and sign-in in $USERHOME/.codex were left alone." 0
+fi
+
+[ "$1" = install ] || exit 1
+[ "$(uname -m)" = x86_64 ] || finish "Codex CLI needs amd64." 1
+if [ ! -x /usr/bin/cosign ]; then
+	echo "Installing cosign, which checks the signature OpenAI's release workflow made."
+	apt-get --no-remove --no-install-recommends -y install cosign || finish "Could not install cosign, so the download cannot be checked. Nothing was installed." 1
+fi
+asuser "$0" place || finish "Codex CLI was not installed." 1
+finish "Installed Codex CLI for $USERNAME. Run codex in a terminal to sign in; codex update keeps it up to date." 0

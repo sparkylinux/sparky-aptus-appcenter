@@ -75,6 +75,10 @@ fi
 # install package now
 #kill -USR1 $YAD_PID
 PACKAGE="$1"
+if [ "$PACKAGE" = "codex" ]; then
+	$SPARKYXTERM "/usr/lib/sparky-aptus-appcenter/bin/aptus-codex install"
+	exit $?
+fi
 
 #if [ "$PACKAGE" = "discord" ]; then
 #	kill -USR1 $YAD_PID

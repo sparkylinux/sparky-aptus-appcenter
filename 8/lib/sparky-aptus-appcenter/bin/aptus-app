@@ -77,7 +77,12 @@ if [ -f /usr/lib/sparky-aptus-appcenter/page-install.html ]; then
 fi
 
 ##### games tools #####
-if [ "$1" = "itch" ]; then
+if [ "$1" = "codex" ]; then
+	if [ "$ARCH64" = "" ]; then
+		SYSTEM="wrong"
+	fi
+	PACKAGE="$1"
+elif [ "$1" = "itch" ]; then
 	if [ "$ARCHARM" != "" ] || [ "$ARCH64ARM" != "" ]; then
 		SYSTEM="wrong"
 	fi
@@ -881,7 +886,9 @@ else
 	PACKAGE="$1"
 fi
 
-if [ "$ERROROFFICE" = "openoff" ]; then
+if [ "$1" = "codex" ]; then
+	ERRORTEXT="$LOCAL004"
+elif [ "$ERROROFFICE" = "openoff" ]; then
 	ERRORTEXT="$LOCAL025"
 elif [ "$ERROROFFICE" = "libreoff" ]; then
 	ERRORTEXT="$LOCAL025"
@@ -962,6 +969,7 @@ if [ "$SYSTEM" != "wrong" ]; then
 if [ -f /tmp/sparky-app1 ]; then
 	rm -f /tmp/sparky-app1
 fi
+if [ "$1" != "codex" ]; then
 apt show $PACKAGE > /tmp/sparky-app1
 #PACKAGE=`cat /tmp/sparky-app1 | grep Package:`
 #if [ "$1" = "discord" ]; then
@@ -1053,6 +1061,27 @@ else
 fi
 
 CHECKPACKAGE0=`apt-cache policy $PACKAGE | head -n2 | tail -n1 | grep [0-9]`
+
+else
+	# The release is on OpenAI's own release host, outside the package archive: the current one, read now.
+	SECTION="Section: devel"
+	MAINTAINER="Author: OpenAI"
+	if RELEASE=$(./bin/aptus-codex info); then
+		VERSION="Version: ${RELEASE% *} (OpenAI's current release, read from releases.openai.com now)"
+		DOWNSIZE="Download-Size: $(numfmt --to=si "${RELEASE#* }")B (${RELEASE#* } bytes)"
+	else
+		VERSION="Version: not read now. $RELEASE"
+		DOWNSIZE="Download-Size: unknown until releases.openai.com can be read"
+	fi
+	INSTSIZE="Installed-Size: in your home folder, not in the system"
+	DEPS="Depends: cosign (installed with Codex CLI when missing)"
+	DESCRIPTION1="Description: Write and review code in the terminal with Codex CLI."
+	DESCRIPTION2="Codex CLI is by OpenAI, Apache-2.0. You need your own OpenAI account.<br />APTus installs OpenAI's current release from OpenAI's own release host for you alone, where OpenAI's own installer puts it (~/.codex/packages/standalone, ~/.local/bin/codex).<br />The download is checked against the Sigstore signature OpenAI's release workflow made and the release's SHA-256 list.<br />Run codex to sign in. Codex CLI updates itself there with codex update. Removal keeps your settings and sign-in.<br />Homepage: https://github.com/openai/codex"
+	CHECKPACKAGE0=""
+	if ./bin/aptus-codex installed >/dev/null 2>&1; then
+		CHECKPACKAGE0="codex"
+	fi
+fi
 
 # install, reinstall or remove discord
 #if [ "$1" = "discord" ]; then
