@@ -365,6 +365,11 @@ elif [ "$1" = "libreoffice" ]; then
 		ERROROFFICE="openoff"
 	fi
 	PACKAGE="$1"
+elif [ "$1" = "nidooffice" ]; then
+	if [ "$ARCH64" = "" ] && [ "$ARCH64ARM" = "" ]; then
+		SYSTEM="wrong"
+	fi
+	PACKAGE="$1"
 elif [ "$1" = "openoffice" ]; then
 	if [ "$ARCHARM" != "" ] || [ "$ARCH64ARM" != "" ]; then
 		SYSTEM="wrong"
@@ -1037,6 +1042,9 @@ if [ "$DESCRIPTION2" = "" ]; then
 		DESCRIPTION2="$LOCAL075"
 	elif [ "$1" = "google-earth-pro-stable" ]; then
 		DESCRIPTION2="$LOCAL075"
+	elif [ "$1" = "nidooffice" ]; then
+		DESCRIPTION1="Description: Local-First AI Office Suite"
+		DESCRIPTION2="Create, view, edit, and automate DOCX, XLSX, PPTX, PDF (with OCR), Markdown, and HTML offline. Free Standard Edition (https://office.nido-holdings.com)."
 	elif [ "$1" = "openoffice" ]; then
 		DESCRIPTION2="$LOCAL075"
 	elif [ "$1" = "protonvpn" ]; then
