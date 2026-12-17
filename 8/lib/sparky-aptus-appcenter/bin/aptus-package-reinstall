@@ -78,6 +78,10 @@ fi
 # reinstall packge now
 #kill -USR1 $YAD_PID
 PACKAGE="$1"
+if [ "$PACKAGE" = "irpf" ]; then
+	$SPARKYXTERM "/usr/lib/sparky-aptus-appcenter/bin/aptus-receita install irpf"
+	exit $?
+fi
 #sleep 1
 
 if [ "$PINGTEST" = "" ]; then

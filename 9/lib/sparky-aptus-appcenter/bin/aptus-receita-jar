@@ -1,0 +1,125 @@
+#!/usr/bin/python3
+# Check of a Java archive's signature without a JDK, for APTus AppCenter's Receita Federal entry (aptus-receita):
+# python3 aptus-receita-jar JAR 'SIGNER NAME'. The same code as the Stereo APTus edition's receitajar.py.
+# GNU GPL 3
+"""The check of a Java archive's signature without a JDK: what jarsigner -verify reads, read with openssl and hashlib.
+
+The Receita Federal publishes no checksum for its programs; the one thing in them that is signed is the launcher archive
+irpf.jar (and the updater's), signed by SERPRO with a code-signing certificate that GlobalSign issued. Checked here, in this order:
+  1. META-INF/*.SF is signed (PKCS#7, META-INF/*.RSA) by a certificate that chains to a root this computer trusts (openssl cms
+     -verify with the system's CA file; -purpose any because a code-signing certificate has no purpose openssl's default accepts;
+     -no_check_time because the signature carries a timestamp countersignature jarsigner trusts, and a certificate outlives
+     its use);
+  2. the signer's subject names the one the caller expects (the organisation of the program's maker): the trust anchor is a name
+     that a certificate authority vouched for after checking the organisation, not a key of ours;
+  3. the .SF file's digest of MANIFEST.MF equals the manifest's, each of its section digests equals the manifest's section, and each
+     manifest section's digest equals the file in the archive;
+  4. every file of the archive (apart from the signature files) is listed in the manifest: a file that is not is told.
+Used by makers.py and, as a program, by the main tree's aptus-receita (python3 receitajar.py JAR 'SIGNER NAME').
+"""
+import base64
+import hashlib
+import os
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+CA_FILE = '/etc/ssl/certs/ca-certificates.crt'
+OPENSSL = '/usr/bin/openssl'
+
+
+class Unsigned(Exception):
+    """The archive is not signed as it should be; the text says which step failed."""
+
+
+class Unchecked(Exception):
+    """The check could not be run on this computer (no openssl, no certificate store); it says nothing about the archive."""
+
+
+def sections(data):
+    """MANIFEST.MF or .SF as bytes: ({main attributes}, {name: the section's own bytes, line ends as written, which is what the
+    digests are taken over}). Continuation lines (a space begins them) are joined to read the name."""
+    eol = b'\r\n' if b'\r\n' in data else b'\n'
+    blocks = data.split(eol + eol)
+    out = {}
+    for block in blocks[1:]:
+        if not block.strip():
+            continue
+        joined = block.replace(eol + b' ', b'').decode('utf-8', 'replace')
+        name = next((line[6:] for line in joined.split(eol.decode()) if line.startswith('Name: ')), None)
+        if name:
+            out[name] = block + eol + eol
+    return blocks[0] + eol + eol, out
+
+
+def attribute(section, key):
+    text = section.decode('utf-8', 'replace').replace('\r\n', '\n').replace('\n ', '')
+    for line in text.split('\n'):
+        if line.startswith(key + ': '):
+            return line[len(key) + 2:].strip()
+    return None
+
+
+def sha256(data):
+    return base64.b64encode(hashlib.sha256(data).digest()).decode()
+
+
+def verify(jar, signer, ca_file=None):
+    """Raises Unsigned with the step that failed; returns (signer's subject line, number of files signed)."""
+    ca_file = ca_file or CA_FILE
+    if not os.access(OPENSSL, os.X_OK):
+        raise Unchecked(f'{OPENSSL} is not on this computer')
+    try:
+        if not os.path.getsize(ca_file):
+            raise Unchecked(f'{ca_file} is empty')
+        open(ca_file, 'rb').close()
+    except OSError as error:
+        raise Unchecked(f'the certificate store {ca_file} cannot be read ({error.strerror})')
+    with zipfile.ZipFile(jar) as archive:
+        names = [n for n in archive.namelist() if not n.endswith('/')]
+        sf = [n for n in names if n.startswith('META-INF/') and n.endswith('.SF')]
+        rsa = [n for n in names if n.startswith('META-INF/') and n.rsplit('.', 1)[-1] in ('RSA', 'DSA', 'EC')]
+        if 'META-INF/MANIFEST.MF' not in names or len(sf) != 1 or len(rsa) != 1:
+            raise Unsigned('no single signature in META-INF')
+        manifest, signature, block = (archive.read(n) for n in ('META-INF/MANIFEST.MF', sf[0], rsa[0]))
+        with tempfile.TemporaryDirectory(prefix='sparky-aptus-jar-') as folder:
+            folder = Path(folder)
+            (folder / 'sf').write_bytes(signature)
+            (folder / 'rsa').write_bytes(block)
+            result = subprocess.run([OPENSSL, 'cms', '-verify', '-inform', 'DER', '-in', str(folder / 'rsa'), '-content',
+                                     str(folder / 'sf'), '-CAfile', ca_file, '-purpose', 'any', '-no_check_time',
+                                     '-signer', str(folder / 'signer.pem'), '-out', '/dev/null'],
+                                    capture_output=True, text=True, errors='replace')
+            if result.returncode:
+                lines = [line for line in (result.stderr + result.stdout).splitlines() if line.strip()]
+                raise Unsigned('the certificate chain is not one this computer trusts: ' + (lines[-1][-200:] if lines else f'openssl exit {result.returncode}'))
+            subject = subprocess.run([OPENSSL, 'x509', '-in', str(folder / 'signer.pem'), '-noout', '-subject', '-nameopt', 'RFC2253'],
+                                     capture_output=True, text=True, errors='replace').stdout.strip()
+        if f'CN={signer},' not in subject.replace('subject=', '') + ',':
+            raise Unsigned(f'signed by {subject[8:200]}, not by {signer}')
+        main_manifest, listed = sections(manifest)
+        _, in_sf = sections(signature)
+        if attribute(signature, 'SHA-256-Digest-Manifest') != sha256(manifest):
+            raise Unsigned('the signature file does not match the manifest')
+        for name, section in listed.items():
+            if name not in in_sf or attribute(in_sf[name], 'SHA-256-Digest') != sha256(section):
+                raise Unsigned(f'the signature file does not cover {name}')
+            if name in archive.namelist() and attribute(section, 'SHA-256-Digest') != sha256(archive.read(name)):
+                raise Unsigned(f'{name} differs from the signed manifest')
+        loose = [n for n in names if not n.startswith('META-INF/') and n not in listed]
+        if loose:
+            raise Unsigned(f'{len(loose)} files are not covered by the signature (for example {loose[0]})')
+        return subject, len(listed)
+
+
+if __name__ == '__main__':
+    try:
+        print(*verify(sys.argv[1], sys.argv[2]))
+    except Unchecked as error:
+        print(error, file=sys.stderr)
+        sys.exit(2)
+    except (Unsigned, OSError, zipfile.BadZipFile) as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)

@@ -63,6 +63,10 @@ ARCH64=`uname -m | grep x86_64`
 ARCH32=`uname -m | grep 686`
 ARCHARM=`uname -m | grep arm`
 ARCH64ARM=`uname -m | grep aarch64`
+# the Receita Federal's Linux installer is for amd64
+if [ "$1" = "irpf" ] && [ "$ARCH64" = "" ]; then
+	SYSTEM="wrong"
+fi
 # checking Sparky 4/5/6
 #SPARKYVERCHECK6="`cat /etc/lsb-release | grep Tolo`"
 #SPARKYVERCHECK5="`cat /etc/lsb-release | grep Nibiru`"
@@ -1053,6 +1057,35 @@ else
 fi
 
 CHECKPACKAGE0=`apt-cache policy $PACKAGE | head -n2 | tail -n1 | grep [0-9]`
+
+if [ "$1" = "irpf" ]; then
+	# The program is the Receita Federal's, outside the package archive: the newest year's installer, read from the Receita now.
+	SECTION="Section: office"
+	MAINTAINER="Author: Receita Federal, Serpro"
+	CHECKPACKAGE0=""
+	if RELEASE=$(./bin/aptus-receita info irpf); then
+		VERSION="Version: ${RELEASE% *} (the Receita's newest, read from its host now)"
+		DOWNSIZE="Download-Size: $(numfmt --to=si --round=nearest "${RELEASE##* }")B (${RELEASE##* } bytes)"
+	else
+		VERSION="Version: not read now. $RELEASE"
+		DOWNSIZE="Download-Size: unknown until the Receita's host can be read"
+	fi
+	INSTSIZE="Installed-Size: in your home folder, not in the system"
+	DEPS="Depends: openssl and the program's window libraries (installed with it when missing)"
+	case "${LANG%%.*}" in
+	pt*)
+		DESCRIPTION1="Description: Preencha a declaração do Imposto de Renda da Pessoa Física com o IRPF da Receita Federal."
+		DESCRIPTION2="O IRPF é o programa da própria Receita Federal, feito pelo Serpro. O APTus só baixa o instalador da Receita do ano mais novo que ela lista e o executa para você, na sua pasta pessoal (~/.local/share/receita-federal), com o Java 17 do próprio instalador.<br />A Receita não publica soma de verificação do instalador: o APTus confere a conexão com o servidor da Receita, o tamanho que ele anunciou e, depois que o instalador rodou, a assinatura do Serpro no arquivo de partida do programa (irpf.jar), sem conferir a data dela nem se o certificado foi revogado. Os demais arquivos não têm assinatura da Receita.<br />O programa se atualiza sozinho pelo registro da Receita. Cada ano é uma pasta própria: Reinstalar acrescenta o ano mais novo ao lado dos antigos. Remover mantém suas declarações (ProgramasRFB) e os registros do programa.<br />Termos da Receita: os programas desenvolvidos pelo Serpro para a Receita Federal são objeto de propriedade intelectual da União e têm seu uso licenciado para o contribuinte para os fins a que se destinam; o instalador não mostra tela de termos.<br />Homepage: https://www.gov.br/receitafederal/pt-br/centrais-de-conteudo/download/pgd/dirpf"
+		;;
+	*)
+		DESCRIPTION1="Description: Fill in the Brazilian personal income tax return with the Receita Federal's IRPF."
+		DESCRIPTION2="IRPF is the Receita Federal's own program, made by Serpro. APTus only fetches the Receita's installer for the newest year the Receita lists and runs it for you alone, in your home folder (~/.local/share/receita-federal), with the installer's own Java 17.<br />The Receita publishes no checksum for its installer: APTus checks the connection to the Receita's host, the size it announced and, once the installer has run, SERPRO's signature on the program's launcher file (irpf.jar), not its date nor whether the certificate was revoked. The program's other files carry no signature of the Receita's.<br />The program updates itself from the Receita's own record. A year is a folder of its own: Reinstall adds the newest year beside the old ones. Removal keeps your declarations (ProgramasRFB) and the program's records.<br />The Receita's terms (from its page, in Portuguese): the programs developed by Serpro for the Receita Federal are the intellectual property of the Union and are licensed to the taxpayer for the purposes they are meant for; the installer shows no terms screen.<br />Homepage: https://www.gov.br/receitafederal/pt-br/centrais-de-conteudo/download/pgd/dirpf"
+		;;
+	esac
+	if ./bin/aptus-receita installed irpf >/dev/null 2>&1; then
+		CHECKPACKAGE0="irpf"
+	fi
+fi
 
 # install, reinstall or remove discord
 #if [ "$1" = "discord" ]; then
