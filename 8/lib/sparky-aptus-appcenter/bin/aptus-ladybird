@@ -1,0 +1,719 @@
+#!/bin/bash
+# Ladybird by the Ladybird Browser Initiative, BSD 2-Clause, for APTus AppCenter.
+# The makers' own package from the makers' own apt repository, which they publish for Ubuntu. Apt updates it from there
+# with the rest of the system. No version, size or checksum is written here: both are read from the makers' package
+# index, and apt checks the index with the makers' key. The key's fingerprint is the one the makers show at
+# https://ladybird.org/download/ (Linux, Ubuntu, Verification).
+# GNU GPL 3
+
+HOST="apt.ladybird.org"
+FINGERPRINT="4F3D5DFE64EBD9BB35D58FBDCF9EF7324C4B27AE"
+# the makers' suite that installs on this Sparky: built for Ubuntu 24.04, with a Qt of its own
+SUITE="noble"
+NEWKEY="Ladybird's makers show the fingerprint of their key at https://ladybird.org/download/. If they have changed their key, an update of APTus brings the new one. After it, press Install or Reinstall again."
+KEY="/etc/apt/keyrings/ladybird.asc"
+SOURCE="/etc/apt/sources.list.d/ladybird.sources"
+# the SHA-256 of the key and the source file when this script placed them; only those are ever deleted
+PLACED="/var/lib/sparky-aptus-appcenter/ladybird"
+# one run at a time. The run that holds the lock deletes the file at its end. One that is ended before it has the lock can leave the
+# empty file there: the next run takes and deletes it, and /run is empty after a start
+LOCK="/run/aptus-ladybird.lock"
+# the files this run placed or replaced, the last one first
+CHANGED=""
+# KB that a private read of the makers' index takes in the work folder, 3600 when it was measured
+ROOM=5000
+UNPACKING=""
+INTERRUPTED=""
+STALE=""
+FAILED=""
+UNWRITTEN=""
+CHILD=""
+TERMINAL=""
+LOCKED=""
+umask 022
+
+# something is at the path $1, also when it is a link that leads nowhere
+there() {
+	[ -e "$1" ] || [ -L "$1" ]
+}
+
+# two files have the same content and date, so $2 was not replaced yet
+same() {
+	cmp -s "$1" "$2" && [ ! "$1" -nt "$2" ] && [ ! "$1" -ot "$2" ]
+}
+
+# the file $1 to the path $2, in one step: a full disk or an interrupt leaves what was there. That is kept aside as it is, with its
+# owner, mode and date
+put() {
+	if [ -f "$2" ]; then
+		mkdir -p "$WORK/old${2%/*}" && cp -a "$2" "$WORK/old$2" || return 1
+	fi
+	CHANGED="$2 $CHANGED"
+	install -m 0644 "$1" "$2.aptus-$$" && mv -fT "$2.aptus-$$" "$2"
+}
+
+# $1 KB can be written into the work folder. A full disk would look like a fault of apt or of the makers' host later on. Not zeros:
+# some file systems pack them to nothing
+room() {
+	head -c "$1K" /dev/urandom > "$WORK/room" && rm -f -- "$WORK/room" && return
+	rm -f -- "$WORK/room"
+	echo "/tmp is full or cannot be written: $1 KB could not be written to ${WORK%/read}."
+	return 1
+}
+
+# the record of what this script placed is $1 from now on, written in one step: when that fails, the earlier one stays
+record() {
+	if [ -n "$1" ]; then
+		echo "$1" > "$PLACED.aptus-$$" && mv -fT "$PLACED.aptus-$$" "$PLACED" && return
+		rm -f -- "$PLACED.aptus-$$"
+		return 1
+	fi
+	rm -f -- "$PLACED" || return 1
+	rmdir "${PLACED%/*}" 2>/dev/null
+	return 0
+}
+
+# the record's lines for what is on the disk after a half undo: the earlier ones, and this run's for the files in $1
+lines() {
+	local file
+	for file in "$KEY" "$SOURCE"; do
+		case "$1 " in
+			*" $file "*) grep -F "  $file" "$PLACED" ;;
+			*) grep -sF "  $file" "$WORK/old$PLACED" ;;
+		esac
+	done
+}
+
+# take back what a run that failed had placed or replaced, and nothing else, unless dpkg already has some of Ladybird. Whoever
+# calls this ignores the signals first: a second Ctrl+C would stop it half way
+undo() {
+	local file back="" failed="" known
+	[ -n "$CHANGED" ] || return
+	if [ -z "$UNPACKING" ] || ! partly; then
+		for file in $CHANGED; do
+			rm -f -- "$file.aptus-$$"
+			# the record comes last
+			if [ "$file" = "$PLACED" ] && [ -n "$failed" ]; then
+				record "`lines "$failed"`" || {
+					known="still says what this run placed, so Install, Reinstall and Remove know the files that are left."
+					[ -z "$back" ] || known="does not know the files that came back, so Install, Reinstall and Remove will leave those alone."
+					echo "$PLACED could not be written (the reason is above). It $known"
+				}
+			elif [ ! -e "$WORK/old$file" ]; then
+				rm -f -- "$file" && continue
+				echo "$file could not be deleted (the reason is above)."
+				failed="$failed $file"
+			elif same "$WORK/old$file" "$file" || { cp -a "$WORK/old$file" "$file.aptus-$$" && mv -fT "$file.aptus-$$" "$file"; }; then
+				[ "$file" = "$PLACED" ] || back=1
+			else
+				rm -f -- "$file.aptus-$$"
+				echo "$file could not be put back (the reason is above). The one that this run placed is there instead."
+				failed="$failed $file"
+			fi
+		done
+		rmdir "${PLACED%/*}" 2>/dev/null
+		[ -n "`configured`" ] || rm -f -- /var/lib/apt/lists/"$HOST"_*
+		if [ -n "$back" ] && [ -z "$failed" ]; then
+			echo "The files that APTus had placed before are back."
+		fi
+	fi
+	CHANGED=""
+}
+
+partly() {
+	case `dpkg-query -W -f '${db:Status-Status}' ladybird 2>/dev/null` in
+		""|not-installed) return 1 ;;
+	esac
+}
+
+# from here on keys and a closed terminal change nothing. To ignore Ctrl+C is not enough: a held one can still hang bash 5.2 while it waits
+# for a program. So the terminal stops sending and showing it, and until then each program is a job of its own ("set -m"). TTOU would stop such a
+# job when it changes the terminal
+quiet() {
+	trap '' HUP INT QUIT TERM TTOU
+	[ -n "$TERMINAL" ] || return
+	set -m
+	stty -isig -echo 2>/dev/null
+}
+
+cleanup() {
+	quiet
+	undo
+	[ -z "$TERMINAL" ] || stty "$TERMINAL" 2>/dev/null
+	rm -rf -- "$WORK"
+	[ -z "$LOCKED" ] || rm -f -- "$LOCK"
+}
+
+# a closed terminal or an interrupt ends a running download at once. Nothing here stops apt while it unpacks or removes: bash
+# runs this only after apt has ended. A closed terminal does not stop apt then either, it finishes, and this script ends.
+# Ctrl+C does reach apt, which stops after what dpkg is doing: the script goes on, to say how far it came. Ctrl+\ counts as Ctrl+C
+stop() {
+	if [ "$1" = INT ] && [ -n "$UNPACKING" ]; then
+		INTERRUPTED=1
+		return
+	fi
+	quiet
+	if [ -n "$CHILD" ]; then
+		kill "$CHILD" 2>/dev/null
+		wait "$CHILD" 2>/dev/null
+	fi
+	[ "$1" = INT ] || exit 1
+	# the interrupted command can have had its output elsewhere, and the terminal shows ^C on the line it was in
+	exec >&4 2>&4 3>&-
+	echo
+	finish "You interrupted it. $KEPT" 1
+}
+
+run() {
+	local code
+	"$@" <&0 &
+	CHILD=$!
+	wait "$CHILD"
+	code=$?
+	CHILD=""
+	return "$code"
+}
+
+# for the entry's page: a run holds the lock now. Only looked at, for a moment and shared, so that two pages do not take each other for a
+# run; no file is made
+if [ "$1" = busy ]; then
+	[ -e "$LOCK" ] || exit 1
+	exec 9< "$LOCK" || exit 1
+	flock -s -n -E 75 9
+	[ $? = 75 ] || exit 1
+	echo "Install, Reinstall or Remove of Ladybird is running now, or its window is still open. Open this page again when it is closed."
+	exit 0
+fi
+
+# the folder is in /tmp whatever TMPDIR says: apt's own account must be able to read the key in it
+if [ "$1" = read ]; then
+	WORK="$2" SUITE="$3"
+else
+	if ! WORK=`mktemp -d /tmp/aptus-ladybird.XXXXXXXXXX` || ! chmod 0755 "$WORK"; then
+		echo "A folder in /tmp could not be made. Nothing was changed."
+		[ "$1" = show ] || read -r
+		exit 1
+	fi
+	trap cleanup EXIT
+	trap stop HUP INT QUIT TERM
+fi
+LOG="$WORK/log"
+
+# say how it ended; what a failed run placed is taken back first. From here on Ctrl+C is ignored, and what was typed before is
+# thrown away, so that no earlier key closes the terminal before the sentence is read; Enter and closing the terminal end it
+finish() {
+	quiet
+	[ "$2" = 0 ] || undo
+	echo
+	echo "$1"
+	echo "Press <ENTER> to exit..."
+	trap 'exit 1' HUP TERM
+	if [ -t 0 ]; then
+		for _ in {1..1000}; do
+			read -r -t 0 || break
+			read -r -t 1
+		done
+	fi
+	read -r
+	exit "$2"
+}
+
+# fetch $1 into $2 ($3 names it in a message); on any failure say what the host answered and return 1
+ask() {
+	local code status
+	status=`curl -K "$WORK/curl" -sS --proto =https --connect-timeout 30 --max-time 120 --max-filesize 1000000 -o "$2" -w '%{http_code}' "$1" 2>/dev/null`
+	code=$?
+	case $code in
+		0) ;;
+		5|6|7) echo "Cannot reach $HOST (curl exit $code). Check your Internet connection."; return 1 ;;
+		18) echo "The transfer of $3 from $HOST was cut (curl exit $code). Try again."; return 1 ;;
+		28) echo "The transfer of $3 from $HOST took too long (curl exit $code). Try again later."; return 1 ;;
+		60|83|91) echo "The certificate of $HOST is not trusted on this computer (curl exit $code)."; return 1 ;;
+		77) echo "The file with the certificates that this computer trusts could not be read (curl exit $code)."; return 1 ;;
+		35|53|54|58|59|64|66|80|82|90|98) echo "A secure connection to $HOST could not be set up (curl exit $code)."; return 1 ;;
+		*) echo "curl could not fetch $3 from $HOST (curl exit $code)."; return 1 ;;
+	esac
+	case $status in
+		200) return 0 ;;
+		404|410) echo "$HOST does not have $3 now (HTTP $status)." ;;
+		403|429) echo "$HOST refused the request (HTTP $status). That does not mean the package is missing. Try again later." ;;
+		5??) echo "$HOST answered with an error of its own (HTTP $status). Try again later." ;;
+		*) echo "$HOST answered HTTP $status for $3." ;;
+	esac
+	return 1
+}
+
+# the suite of Ladybird's repository in the sources apt reads, empty when there is none; "indextargets" would miss a source
+# that was written but not updated yet
+configured() {
+	LC_ALL=C apt-get update --print-uris 2>/dev/null |
+		sed -n "s#^'https\{0,1\}://$HOST/dists/\([^/]*\)/InRelease'.*#\1#p" | head -n1
+}
+
+# this script placed the file $1, and nobody changed it since. It never places a link
+ours() {
+	[ -f "$PLACED" ] && [ -f "$1" ] && [ ! -L "$1" ] && grep -F "  $1" "$PLACED" | sha256sum --status -c - 2>/dev/null
+}
+
+# the suite to read: this Sparky's, or the one of a repository that this script did not place
+suite() {
+	local found
+	ours "$SOURCE" || found=`configured`
+	echo "${found:-$SUITE}"
+}
+
+# the fingerprints of all primary keys in the file $1, public and secret ones
+keys() {
+	mkdir -p "$WORK/gnupg" && chmod 0700 "$WORK/gnupg"
+	gpg --homedir "$WORK/gnupg" --batch --no-autostart --show-keys --with-colons "$1" 2>/dev/null |
+		awk -F: '$1=="pub" || $1=="sec" {key=1} $1=="fpr" && key {print $10; key=0}' | sort -u | paste -sd' '
+}
+
+# the account apt downloads and checks with
+account() {
+	id -u _apt >/dev/null 2>&1 && return
+	echo "The account _apt, which apt uses for downloads, is not on this system."
+	return 1
+}
+
+# of the system's settings of apt only those for the transfer (proxy, certificates)
+transfer() {
+	apt-config dump | grep '^Acquire::' | grep -v '^Acquire::IndexTargets'
+}
+
+# apt's settings for a private read of the makers' index in $WORK, with those for the transfer from standard input: no hook of the
+# system runs, and no pin or default release hides the package. The file belongs to whoever runs this: root in an install, so
+# nothing that apt's account can write decides what root runs, and apt's account for the page
+settings() {
+	mkdir -p "$WORK/lists/partial" "$WORK/cache" && : > "$WORK/status" && : > "$WORK/apt.conf" && chmod 0600 "$WORK/apt.conf" || return 1
+	{
+		cat
+		cat << EOF
+Acquire::AllowInsecureRepositories "false";
+APT::Update::Error-Mode "any";
+Dir::Etc::Main "/dev/null";
+Dir::Etc::Parts "/dev/null";
+Dir::Etc::SourceList "$WORK/private.sources";
+Dir::Etc::SourceParts "/dev/null";
+Dir::Etc::Preferences "/dev/null";
+Dir::Etc::PreferencesParts "/dev/null";
+Dir::State::Lists "$WORK/lists";
+Dir::State::Status "$WORK/status";
+Dir::Cache "$WORK/cache";
+EOF
+	} >> "$WORK/apt.conf"
+}
+
+# the value of apt's setting $1
+setting() {
+	sed -n "s#^Acquire::$1 \"\(.*\)\";\$#\1#Ip" "$WORK/apt.conf" | tail -n1
+}
+
+# curl goes the way apt goes: the same proxy, in apt's order, and the same certificates
+curlsettings() {
+	local name value
+	: > "$WORK/curl" && chmod 0600 "$WORK/curl"
+	for name in "https::Proxy::$HOST" "http::Proxy::$HOST" https::Proxy http::Proxy; do
+		value=`setting "$name"`
+		[ -z "$value" ] || break
+	done
+	# apt can also ask a program of the system for the proxy
+	name=`APT_CONFIG="$WORK/apt.conf" /usr/lib/apt/apt-helper auto-detect-proxy "https://$HOST/" 2>/dev/null | sed -n "s/^Using proxy '\(.*\)' for .*/\1/p"`
+	value="${name:-$value}"
+	case $value in
+		"") ;;
+		DIRECT) echo 'noproxy = "*"' ;;
+		*) echo "proxy = \"$value\"" ;;
+	esac >> "$WORK/curl"
+	value=`setting https::CaInfo`
+	[ -z "$value" ] || echo "cacert = \"$value\"" >> "$WORK/curl"
+}
+
+# what went wrong with Ladybird's index in apt's output in $LOG; return 1 when nothing did. On a system that allows unsigned
+# repositories apt only warns and ends with 0
+indexfault() {
+	grep -E "^(Err:|E:|W: (Failed|GPG|An error|OpenPGP|Signature verification failed|The repository)).*$HOST" "$LOG" > "$WORK/fault" || return 1
+	awk -v host="$HOST" '/^Err:/ {ours=index($0,host); next} ours && /^  /; {ours=0}' "$LOG" >> "$WORK/fault"
+	cat "$WORK/fault" >&2
+	# apt calls an index it could not fetch or check "not signed" too, so the other reasons are looked for first
+	if grep -qE 'Connection timed out|Error reading from server|OpenSSL error: .*unexpected eof' "$WORK/fault"; then
+		echo "$HOST did not finish answering: it stopped before its package index was complete."
+	elif grep 'Failed to fetch' "$WORK/fault" | grep -qviE 'signature|NO_PUBKEY|sqv|gpgv|OpenPGP'; then
+		echo "The package index of $HOST could not be fetched."
+	elif grep -qiE 'certificate is revoked|REVKEYSIG' "$WORK/fault"; then
+		echo "The key of Ladybird's makers was revoked, so the package index of $HOST was refused."
+	elif grep -qE 'not live.*Expired on|KEYEXPIRED|EXPKEYSIG' "$WORK/fault"; then
+		echo "The key of Ladybird's makers has expired, so the package index of $HOST was refused."
+	elif grep -qiE 'not readable|Failed to parse keyring' "$WORK/fault"; then
+		echo "apt could not read the key for the package index of $HOST, so the index was not used."
+	elif grep -qiE 'signature|not signed|NO_PUBKEY|sqv|gpgv|OpenPGP' "$WORK/fault"; then
+		echo "The package index of $HOST is not signed with the key that is expected for it. It was refused. $NEWKEY"
+	elif grep -qE 'does (not|no longer) have a Release file' "$WORK/fault"; then
+		echo "$HOST does not have a package index for `sed -n "s#.*$HOST/* \([^ ]*\) Release.*#\1#p" "$WORK/fault" | head -n1` now."
+	else
+		echo "apt could not use the package index of $HOST."
+	fi
+}
+
+# the makers' key, source file and package index of the suite $1 into $WORK, each checked. What is used and placed is not the key file as it
+# came but the one key with the makers' fingerprint, taken out of an empty keyring the file was imported into: programs
+# differ in what they read from a file with more in it
+fetch() {
+	local suite="$1" found file ring="$WORK/ring"
+	curlsettings
+	ask "https://$HOST/ladybird.asc" "$WORK/fetched.asc" "the signing key" || return 1
+	found=`keys "$WORK/fetched.asc"`
+	if [ "$found" != "$FINGERPRINT" ]; then
+		case " $found " in
+			*" $FINGERPRINT "*) echo "The key file at $HOST holds a key besides the one that this version of APTus knows for Ladybird (in the file: $found, expected: $FINGERPRINT alone). It was refused and nothing was changed. $NEWKEY" ;;
+			*) echo "The key at $HOST is not the one that this version of APTus knows for Ladybird (its fingerprint: ${found:-unreadable}, expected: $FINGERPRINT). It was refused and nothing was changed. $NEWKEY" ;;
+		esac
+		return 1
+	fi
+	mkdir -m 0700 "$ring" && gpg --homedir "$ring" --batch --no-autostart --import "$WORK/fetched.asc" 2>/dev/null
+	gpg --homedir "$ring" --batch --no-autostart --armor --export "$FINGERPRINT" > "$WORK/ladybird.asc" 2>/dev/null
+	if [ "`keys "$WORK/ladybird.asc"`" != "$FINGERPRINT" ]; then
+		echo "The signing key from $HOST could not be read into a keyring. It was not used."
+		return 1
+	fi
+	file="$WORK/ladybird.sources"
+	ask "https://$HOST/ladybird-$suite.sources" "$file" "the source file for $suite" || return 1
+	if [ "`sed 's/:.*//' "$file" | LC_ALL=C sort | tr '\n' ' '`" != "Architectures Components Signed-By Suites Types URIs " ] ||
+		! grep -qx "Types: deb" "$file" || ! grep -qx "URIs: https://$HOST/" "$file" || ! grep -qx "Components: main" "$file" ||
+		! grep -qx "Suites: $suite" "$file" || ! grep -qx "Signed-By: $KEY" "$file"; then
+		echo "The source file at $HOST has other lines than expected, so it was not used."
+		return 1
+	fi
+	sed "s#^Signed-By:.*#Signed-By: $WORK/ladybird.asc#" "$file" > "$WORK/private.sources"
+	LC_ALL=C APT_CONFIG="$WORK/apt.conf" run apt-get update > "$LOG" 2>&1 && return 0
+	indexfault || { cat "$LOG" >&2; echo "apt could not read the package index of $HOST."; }
+	return 1
+}
+
+# the sources of apt that name the key's file
+users() {
+	grep -lE "^[^#]*$KEY" /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null | paste -sd' '
+}
+
+# a key file that this script did not place, or that was changed since, is used only when it holds the expected key alone. One
+# that this script placed with another key is from before the makers changed theirs: it is to be replaced
+keycheck() {
+	local found way="Delete the link"
+	if [ -L "$KEY" ]; then
+		[ -z "$FOUND" ] || ours "$SOURCE" || way="Put the key file itself there in place of the link"
+		finish "$KEY is a link (to `readlink "$KEY"`) that APTus did not place, so it was left alone. $way, then press $BUTTON on Ladybird's page again. $KEPT" 1
+	fi
+	[ -e "$KEY" ] || return
+	found=`keys "$KEY"`
+	if ours "$KEY"; then
+		[ "$found" = "$FINGERPRINT" ] || STALE=1
+		return
+	fi
+	[ "$found" = "$FINGERPRINT" ] ||
+		finish "$KEY does not hold only the key that this version of APTus knows for Ladybird (in the file: ${found:-nothing readable}, expected: $FINGERPRINT). APTus did not place it, or it was changed since, so it was left alone. $NEWKEY $KEPT" 1
+}
+
+# the makers' key and source file onto the system; "place key" puts only the key there
+place() {
+	local only="$1" kept="$KEPT" was="APTus has no record of placing it" on="switch it on again"
+	if [ -z "$only" ] && [ -L "$SOURCE" ]; then
+		finish "$SOURCE is a link (to `readlink "$SOURCE"`) that APTus did not place, and apt does not read $HOST from it, so it was left alone. If you do not need the link, delete it, then press $BUTTON on Ladybird's page again. $KEPT" 1
+	elif [ -z "$only" ] && [ -e "$SOURCE" ] && ! ours "$SOURCE"; then
+		if grep -qsF "  $SOURCE" "$PLACED"; then
+			was="APTus placed it and it was changed since" on="switch it on again, or delete it"
+		fi
+		finish "$SOURCE is on this system, but apt does not read $HOST from it. $was, so it was left alone. If it was switched off, $on. Then press $BUTTON on Ladybird's page again. $KEPT" 1
+	fi
+	[ -z "$STALE" ] || KEPT="The key that APTus placed earlier is still in $KEY. Try again later from Ladybird's page. $KEPT"
+	transfer | settings || finish "A folder for reading the package index of $HOST could not be prepared. $KEPT" 1
+	fetch "`suite`" || finish "$KEPT" 1
+	mkdir -p "${PLACED%/*}" /etc/apt/keyrings || finish "Could not make the folders for the key and the source file. $KEPT" 1
+	(cd "$WORK" && sha256sum ladybird.asc ladybird.sources) | sed "s#  .*asc#  $KEY#;s#  .*sources#  $SOURCE#" > "$WORK/placed"
+	if [ -n "$only" ]; then
+		# only the key: the source is the person's, or what the record says of it stays
+		{ grep -vF "  $KEY" "$PLACED"; grep -F "  $KEY" "$WORK/placed"; } > "$WORK/record"
+	elif [ -e "$KEY" ] && ! ours "$KEY"; then
+		grep -F "  $SOURCE" "$WORK/placed" > "$WORK/record"
+	else
+		cp "$WORK/placed" "$WORK/record"
+	fi
+	KEPT="$kept"
+	put "$WORK/record" "$PLACED" || finish "Could not write $PLACED. $KEPT" 1
+	if grep -qF "  $KEY" "$PLACED"; then
+		put "$WORK/ladybird.asc" "$KEY" || finish "Could not write $KEY. $KEPT" 1
+	fi
+	[ -z "$STALE" ] || echo "Replaced the key that APTus placed earlier with the one that this version knows for Ladybird: $KEY"
+	[ -z "$only" ] || return 0
+	put "$WORK/ladybird.sources" "$SOURCE" || finish "Could not write $SOURCE. $KEPT" 1
+	echo "Added Ladybird's repository: $SOURCE"
+}
+
+# delete what this script placed, as long as nobody changed it; the key stays while a source still names it, because apt could
+# not update without it. The record keeps what is still there, also a file that was changed: it was placed here
+unplace() {
+	local file users left before sum
+	for file in "$SOURCE" "$KEY"; do
+		users=""
+		[ "$file" = "$SOURCE" ] || users=`users`
+		if [ -L "$file" ]; then
+			echo "$file was left alone: it is a link, and APTus did not place it."
+		elif [ -e "$file" ] && [ -n "$users" ]; then
+			echo "$file was kept: apt needs it for ${users// / and }."
+		elif ours "$file"; then
+			if rm -f -- "$file"; then
+				echo "Deleted $file"
+			else
+				echo "$file could not be deleted."
+				FAILED="$FAILED $file"
+			fi
+		elif [ -e "$file" ]; then
+			echo "$file was left alone: APTus did not place it, or it was changed since."
+		fi
+	done
+	before=`cat "$PLACED"`
+	left=`while read -r sum file; do
+		if [ -e "$file" ] && [ ! -L "$file" ]; then
+			echo "$sum  $file"
+		fi
+	done < "$PLACED"`
+	# nothing of the record is gone, so there is nothing to write
+	[ "$left" = "$before" ] || record "$left" || UNWRITTEN=" The record of what APTus placed, $PLACED, could not be brought up to date (the reason is above). The earlier one is still there, and it also names what is gone now. An Install that adds the repository again replaces it, and so does another Remove."
+	[ -n "`configured`" ] || rm -f -- /var/lib/apt/lists/"$HOST"_*
+}
+
+# there must be room for $1 KB in the work folder, and apt must be free and in order, before anything starts
+ready() {
+	room "$1" || finish "The reason is above. Nothing was changed. Make room in /tmp, then try again." 1
+	LC_ALL=C apt-get check > "$LOG" 2>&1 && return 0
+	cat "$LOG"
+	# apt ends with 100 for every error, so its words are the only sign of a full disk, and LC_ALL=C keeps them the same. It also
+	# needs room of its own: in /tmp about the size of the largest InRelease file, and for its caches when they are not there
+	if grep -q 'No space left on device' "$LOG"; then
+		finish "apt could not write, because a disk it writes to is full (its words are above). Nothing was changed. Make room where apt writes, in /tmp, /var/cache/apt or /var/lib/apt/lists, then try again." 1
+	fi
+	if grep -q 'Could not get lock' "$LOG"; then
+		finish "Another program is installing or updating packages now. Wait until it ends and try again. Nothing was changed." 1
+	fi
+	finish "apt reports a problem with the packages of this system (above) that must be repaired first. Nothing was changed." 1
+}
+
+# what "apt show" says of Ladybird in the makers' index, for the entry's page. Only looking at a page must not let root read
+# what comes from the network, so "show" hands the work to "read", under apt's own account for downloads, for 20 seconds at most.
+# That account gets one empty folder and fills it itself. Its words go into a page, so they are made plain text
+if [ "$1" = read ]; then
+	room "$ROOM" || exit 1
+	settings || { echo "A folder for reading the package index of $HOST could not be prepared."; exit 1; }
+	fetch "$SUITE" || exit 1
+	APT_CONFIG="$WORK/apt.conf" apt show ladybird > "$WORK/shown" 2>/dev/null
+	if ! grep -q '^Version:' "$WORK/shown"; then
+		echo "The package index of $HOST was read, but apt finds no Ladybird in it."
+		exit 1
+	fi
+	cat "$WORK/shown"
+	exit 0
+fi
+
+if [ "$1" = show ]; then
+	SUITE=`suite`
+	account || exit 1
+	if ! install -d -m 0700 -o _apt "$WORK/read"; then
+		echo "A folder for reading the package index of $HOST could not be prepared."
+		exit 1
+	fi
+	SHOWN=`transfer | timeout -k 1 20 setpriv --reuid=_apt --regid=nogroup --clear-groups --no-new-privs --inh-caps=-all \
+		env -u TMPDIR HOME="$WORK/read" "$0" read "$WORK/read" "$SUITE" 2>/dev/null`
+	CODE=$?
+	case $CODE in
+		0) ;;
+		124|137) SHOWN="Reading the package index of $HOST did not end within 20 seconds." ;;
+		*) SHOWN="${SHOWN:-The package index of $HOST could not be read (exit $CODE).}" ;;
+	esac
+	echo "$SHOWN" | sed 's/&/\&amp;/g;s/</\&lt;/g;s/>/\&gt;/g'
+	exit "$CODE"
+fi
+
+# one sentence about the repository, for the entry's page
+if [ "$1" = repository ]; then
+	if [ -n "`configured`" ]; then
+		echo "This system already has a repository for Ladybird, and apt updates Ladybird from there."
+	elif there "$SOURCE" && ! ours "$SOURCE"; then
+		echo "$SOURCE is on this system, but apt does not read $HOST from it."
+	else
+		echo "The repository is added to this system with the package, and apt updates Ladybird from there."
+	fi
+	exit 0
+fi
+
+case $1 in
+	install|reinstall|remove) ;;
+	*) exit 1 ;;
+esac
+KEPT="Nothing was changed."
+exec 4>&1
+# a terminal throws away what it did not show yet when Ctrl+C is pressed: a key held down would wipe out the last sentence. Its
+# settings are given back at the end
+TERMINAL=`stty -g 2>/dev/null`
+[ -z "$TERMINAL" ] || stty noflsh
+# this script has only backquotes, no other form of command substitution: bash 5.2 can run a trap while it reads
+# one of those, and then refuses the trap's command and forgets the key that was pressed
+trap 'stop INT' INT QUIT
+
+# held until the window is closed. apt closes it for what it starts, so nothing that a package starts holds it on. A
+# file that another run deleted since it was opened here is no lock any more
+exec 9>> "$LOCK" && flock -n -E 75 9 && { [ "$LOCK" -ef /dev/fd/9 ] || ( exit 75 ); }
+case $? in
+	0) LOCKED=1 ;;
+	75) finish "Another Install, Reinstall or Remove of Ladybird is running, or its window is still open. Nothing was changed. Try again when it is closed." 1 ;;
+	*) finish "$LOCK could not be locked (the reason is above). Nothing was changed." 1 ;;
+esac
+
+if [ "$1" = remove ]; then
+	DONE="Ladybird was removed."
+	partly || DONE="Ladybird is not installed."
+	[ -f "$PLACED" ] || partly || finish "$DONE Nothing was changed." 0
+	ready 64
+	if partly; then
+		HAVE=`dpkg-query -W -f '${db:Status-Status}' ladybird 2>/dev/null`
+		UNPACKING=1
+		apt-get purge ladybird
+		CODE=$?
+		# what follows takes a moment and is done whole
+		quiet
+		if [ -n "$INTERRUPTED" ] && partly; then
+			[ "`dpkg-query -W -f '${db:Status-Status}' ladybird 2>/dev/null`" != "$HAVE" ] || finish "You interrupted it. Nothing was removed." 1
+			finish "You interrupted apt while it was working. Ladybird is not removed completely. Press Remove on its page again." 1
+		fi
+		[ -z "$INTERRUPTED" ] || CODE=0
+		case $CODE in
+			0) ;;
+			1) finish "You answered no. Ladybird is still installed." 1 ;;
+			*) finish "apt could not remove Ladybird. Its reason is above." 1 ;;
+		esac
+	fi
+	quiet
+	if [ -f "$PLACED" ]; then
+		unplace
+	elif [ -n "`configured`" ]; then
+		echo "APTus has no record of having set up Ladybird's repository, so it was left alone."
+	fi
+	[ -z "$FAILED" ] || finish "Not all of Ladybird is gone: this could not be deleted and is still there:$FAILED. The reason is above. Its page keeps the Remove button until it is gone.$UNWRITTEN" 1
+	DONE="$DONE$UNWRITTEN"
+	if ours "$KEY"; then
+		# only the file that this script places can be one to delete: any other, such as /etc/apt/sources.list, can hold more
+		MINE="" OTHERS=""
+		for FILE in `users`; do
+			if [ "$FILE" = "$SOURCE" ] && [ ! -L "$FILE" ]; then MINE=1; else OTHERS="${OTHERS:+$OTHERS and }$FILE"; fi
+		done
+		case $MINE:$OTHERS in
+			1:) WHY="$SOURCE still uses it. If you do not need that file any more, delete it, then" ;;
+			1:*) WHY="$SOURCE and Ladybird's lines in $OTHERS still use it. If you do not need $SOURCE any more, delete it. When those lines are gone too," ;;
+			*) WHY="Ladybird's lines in $OTHERS still use it. When those lines are gone," ;;
+		esac
+		finish "$DONE The key $KEY is still there, because $WHY press Remove on Ladybird's page again: that deletes the key." 0
+	fi
+	finish "$DONE Files in home folders were left alone." 0
+fi
+
+case $1 in
+	install) AGAIN=() BUTTON="Install" KEPT="Ladybird was not installed." ;;
+	reinstall) AGAIN=(--reinstall) BUTTON="Reinstall" KEPT="The installed Ladybird was left as it was." ;;
+esac
+HAVE=`dpkg-query -W -f '${db:Status-Status} ${Version}' ladybird 2>/dev/null`
+case $1:$HAVE in
+	install:installed*|install:triggers-*) finish "Ladybird ${HAVE#* } is already installed. Nothing was changed." 0 ;;
+	reinstall:installed*) ;;
+	# installed too, only a trigger, its own or that of another package, has not run yet: a reinstallation runs it
+	reinstall:triggers-*) echo "Ladybird is installed, but waits for a trigger that has not run yet." ;;
+	reinstall:|reinstall:not-installed*|reinstall:config-files*) KEPT="Ladybird was not installed." ;;
+	# half installed: apt cannot reinstall that, a plain install finishes it
+	reinstall:*) AGAIN=() KEPT="Ladybird is still not installed completely." ;;
+esac
+ARCH=`dpkg --print-architecture`
+case $ARCH in
+	amd64|arm64) ;;
+	*) finish "Ladybird's makers have packages for amd64 and arm64 only, not for $ARCH. Nothing was changed." 1 ;;
+esac
+account || finish "$KEPT" 1
+ready "$ROOM"
+FOUND=`configured`
+if [ -z "$FOUND" ] || ours "$SOURCE" || [ -n "`users`" ]; then
+	keycheck
+fi
+if ours "$SOURCE" && ! grep -qx "Suites: $SUITE" "$SOURCE"; then
+	echo "$SOURCE is from APTus for another Sparky version. It is replaced with the one for this version ($SUITE)."
+	place
+elif [ -z "$FOUND" ] || { ours "$SOURCE" && { ! there "$KEY" || [ -n "$STALE" ]; }; }; then
+	place
+elif ! ours "$SOURCE"; then
+	[ -z "$STALE" ] || place key
+	echo "This system already has a repository for Ladybird that APTus did not place, or that was changed since. It is used as it is."
+fi
+
+mkfifo "$WORK/out" || finish "A folder for reading the package lists could not be prepared. $KEPT" 1
+exec 3<> "$WORK/out"
+tee "$LOG" < "$WORK/out" 3>&- &
+TEE=$!
+LC_ALL=C run apt-get update >&3 2>&1
+exec 3>&-
+wait "$TEE"
+if grep -q 'Could not get lock' "$LOG"; then
+	finish "Another program is updating the package lists now. Wait until it ends and try again. $KEPT" 1
+fi
+indexfault && finish "$KEPT" 1
+if grep -qE '^(Err:|E: (Failed to fetch|The repository) )' "$LOG"; then
+	echo "Another repository of this system could not be read (above). Going on with the package lists that are here."
+elif grep -q '^E:' "$LOG"; then
+	echo "apt reported an error that does not name $HOST (above). Going on with the package lists that are here."
+fi
+
+if ! LC_ALL=C apt-get -s "${AGAIN[@]}" install ladybird > "$LOG" 2>&1; then
+	cat "$LOG"
+	finish "This system cannot meet what the Ladybird package needs. apt's reason is above. $KEPT" 1
+fi
+if grep -qE '^Remv|DOWNGRADED' "$LOG"; then
+	grep -vE '^(Inst|Conf)' "$LOG"
+	finish "Installing Ladybird would remove or downgrade other packages (above). $KEPT" 1
+fi
+if ! grep -qE '^(Inst|Conf) ladybird .*Ladybird:' "$LOG"; then
+	finish "apt does not take Ladybird from the repository of its makers on this system. $KEPT" 1
+fi
+
+run apt-get --no-remove --download-only "${AGAIN[@]}" install ladybird
+case $? in
+	0) ;;
+	1) finish "You answered no. $KEPT" 1 ;;
+	*) finish "A package could not be downloaded. apt's reason is above. $KEPT" 1 ;;
+esac
+AUDIT=`dpkg --audit 2>/dev/null`
+UNPACKING=1
+apt-get -y --no-remove "${AGAIN[@]}" install ladybird
+CODE=$?
+# after an interrupt apt ends with an error even when all was done, so dpkg is asked what there is
+if [ -n "$INTERRUPTED" ]; then
+	quiet
+	NOW=`dpkg --audit 2>/dev/null`
+	STATE=`dpkg-query -W -f '${db:Status-Status}' ladybird 2>/dev/null`
+	WHY="You interrupted apt while it was working."
+	echo "$NOW"
+	case $STATE:$NOW in
+		installed:|installed:"$AUDIT")
+			CHANGED=""
+			[ ${#AGAIN[@]} = 0 ] || finish "$WHY Ladybird is installed and complete, but maybe not installed again." 1
+			finish "Installed Ladybird: the interrupt came too late to stop it. It is updated with the rest of the system." 0 ;;
+		:|not-installed:|:"$AUDIT"|not-installed:"$AUDIT") finish "$WHY $KEPT" 1 ;;
+		:*|not-installed:*) finish "$WHY $KEPT Packages that it needs are unpacked but not set up yet (above). Press Install on Ladybird's page again: that finishes them." 1 ;;
+		*) finish "$WHY Ladybird is not installed completely. Press Reinstall on its page to finish it, or Remove to take away what is there." 1 ;;
+	esac
+fi
+if [ "$CODE" != 0 ]; then
+	if partly; then
+		finish "apt did not complete the installation of Ladybird. Its reason is above. Remove takes away what is there." 1
+	fi
+	finish "The packages were downloaded, but apt could not install them. Its reason is above. $KEPT" 1
+fi
+CHANGED=""
+case $HAVE:`dpkg-query -W -f '${db:Status-Status}' ladybird 2>/dev/null` in
+	triggers-*:installed) finish "Installed Ladybird again, and it does not wait for a trigger any more. It is updated with the rest of the system." 0 ;;
+	*:triggers-*) finish "Installed Ladybird, but it waits for a trigger that has not run yet. It is updated with the rest of the system." 0 ;;
+esac
+finish "Installed Ladybird. It is updated with the rest of the system." 0

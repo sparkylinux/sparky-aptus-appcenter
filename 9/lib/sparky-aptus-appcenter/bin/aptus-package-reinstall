@@ -75,6 +75,11 @@ else
 	exit 1
 fi
 
+if [ "$1" = "ladybird" ]; then
+	$SPARKYXTERM "/usr/lib/sparky-aptus-appcenter/bin/aptus-ladybird reinstall"
+	exit $?
+fi
+
 # reinstall packge now
 #kill -USR1 $YAD_PID
 PACKAGE="$1"

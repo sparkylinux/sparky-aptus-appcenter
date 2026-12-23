@@ -701,6 +701,11 @@ elif [ "$1" = "tor-browser" ]; then
 #		SYSTEM="wrong"
 #	fi
 #	PACKAGE="$1"
+elif [ "$1" = "ladybird" ]; then
+	if [ "$ARCH64" = "" ] && [ "$ARCH64ARM" = "" ]; then
+		SYSTEM="wrong"
+	fi
+	PACKAGE="$1"
 elif [ "$1" = "viper-browser" ]; then
 	if [ "$ARCHARM" != "" ] || [ "$ARCH64ARM" != "" ]; then
 		SYSTEM="wrong"
@@ -981,6 +986,17 @@ apt show $PACKAGE > /tmp/sparky-app1
 #else
 #	PACKAGE="$PACKAGE"
 #fi
+if [ "$1" = "ladybird" ]; then
+	# read from the makers' own package index now, in the lines "apt show" prints
+	NOTREAD=`./bin/aptus-ladybird show 2>/dev/null`
+	if [ $? -eq 0 ]; then
+		echo "$NOTREAD" > /tmp/sparky-app1
+		NOTREAD=""
+	else
+		: > /tmp/sparky-app1
+		NOTREAD="${NOTREAD:-The package index of apt.ladybird.org could not be read.}"
+	fi
+fi
 VERSION=`cat /tmp/sparky-app1 | grep Version:`
 if [ "$VERSION" != "" ]; then
 	VERSION="$VERSION"
@@ -1183,6 +1199,24 @@ else
 			PACKTEXT="$LOCAL014"
 			PACKBUTTONS="<a href="aptus://debinst_$1" class="buttonmenu">$LOCAL010</a>&nbsp;&nbsp; <a href="aptus://idzi_idzi" class="buttonmenu">$LOCAL001</a><br />"
 		fi
+	fi
+fi
+
+if [ "$1" = "ladybird" ]; then
+	if [ "$NOTREAD" != "" ]; then
+		VERSION="Version: not read now. $NOTREAD"
+		DOWNSIZE="Download-Size: not known now"
+		DESCRIPTION1="Description: Ladybird Web Browser"
+	fi
+	BUSY=`./bin/aptus-ladybird busy`
+	DESCRIPTION2="$DESCRIPTION2<br />
+		Ladybird is alpha software. Its makers, the Ladybird Browser Initiative, take bug reports from within Ladybird or at https://github.com/LadybirdBrowser/ladybird/issues<br />
+		This is the makers' own package from their own repository, apt.ladybird.org, which they publish for Ubuntu. ${BUSY:-`./bin/aptus-ladybird repository`}"
+	if [ "$BUSY" = "" ] && [ "$CHECKPACKAGE0" = "" ] && [ -f /var/lib/sparky-aptus-appcenter/ladybird ]; then
+		# something that APTus placed stayed after a removal, for a reason that the removal said
+		PACKBUTTONS="<a href=aptus://debremo_$1 class=buttonmenu>$LOCAL008</a>&nbsp;&nbsp; $PACKBUTTONS"
+		DESCRIPTION2="$DESCRIPTION2<br />
+		Files of an earlier Ladybird from APTus are still on this system. Remove deletes each one that nobody changed, when nothing needs it any more."
 	fi
 fi
 
